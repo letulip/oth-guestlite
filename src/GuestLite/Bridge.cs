@@ -33,17 +33,20 @@ namespace GuestLite
     //
     // So, while Fusion waits at its limit with the car moving, this writes into that offset the way the car went on
     // (its velocity turning with its angular velocity, up to BridgeMaxSeconds, then held), divided by this frame's fade
-    // so that what is drawn is exactly that. When Fusion goes on, the car is drawn where it was carried on to and eased
-    // to the game's car with a time constant of 0.15 s; the game's own corrections meanwhile are added to that.
+    // so that what is drawn is exactly that. The game draws the car a tick behind its simulation and goes on drawing its
+    // last tick for a moment after the ticks stop, so the bridge starts where that drawing ends. When Fusion goes on,
+    // the car is drawn where it was carried on to and eased to the game's car with a time constant of 0.15 s; the return
+    // takes the game's own corrections in, position and rotation, and when the game resets its offset it goes on from
+    // what it drew.
     internal static class Bridge
     {
         private enum Mode { Idle, Bridging, Returning }
 
-        private const float MinSpeed = 1.5f;            // m/s: slower, a stall is hardly seen
-        private const float ReturnTau = 0.15f;          // s: the eased return's time constant
-        private const float TeleportMetres = 15f;       // farther at the resume: a teleport, left to the game
-        private const float TeleportDegrees = 90f;
-        private const float DoneMetres = 0.01f, DoneDegrees = 0.2f;
+        internal const float MinSpeed = 1.5f;            // m/s: slower, a stall is hardly seen
+        internal const float ReturnTau = 0.15f;          // s: the eased return's time constant
+        internal const float TeleportMetres = 15f;       // farther at the resume: a teleport, left to the game
+        internal const float TeleportDegrees = 90f;
+        internal const float DoneMetres = 0.01f, DoneDegrees = 0.2f;
         private const float TellEvery = 30f;
         private const int MaxErrors = 3;
 
@@ -68,16 +71,19 @@ namespace GuestLite
         // the bridge's state
         private static Mode _mode;
         private static int _lastTick = int.MinValue;
-        private static float _t, _frozen, _gTau;
-        private static NV _v, _w, _d, _g0, _r0, _applied, _drawnPos, _drawnPrev;
-        private static NQ _g0r, _r0r, _appliedR, _drawnRot;
+        private static float _frozen, _gTau;
+        private static float _alpha = 0.5f;             // Fusion's LocalAlpha in the last frame that had a tick
+        private static float _lead;                     // s: what the game's own drawing of its last tick still had to show
+        private static float _bridged;                  // s: the bridge's own clock, from where that drawing ended
+        private static NV _v, _w, _d, _g0, _applied, _drawnPos, _drawnPrev;
+        private static NQ _g0r, _appliedR, _drawnRot;
         private static bool _haveDrawn, _slowStall;
-        private static int _checkFrames;
-        private static float _checkMoved, _checkWanted;
-        private static float _firstSpeed;
+        private static int _checkFails;
+        private static float _checkStep, _checkMoved, _checkWanted;
 
         // what it did this visit, and in the last TellEvery
         private static int _episodes, _under01, _under025, _under05, _held, _slowStalls, _teleports, _pendingFrames, _adopted;
+        private static int _resets, _bad;
         private static float _longest, _residualSum, _residualMax;
         private static int _windowEpisodes;
         private static float _windowLongest, _windowResidualMax;
@@ -91,7 +97,7 @@ namespace GuestLite
             _prepared = true;
             var watch = Stopwatch.StartNew();
             int done = 0, failed = 0;
-            foreach (var type in new[] { typeof(Bridge), typeof(Far), typeof(Dangling) })
+            foreach (var type in new[] { typeof(Bridge), typeof(Neighbours), typeof(Far), typeof(Dangling) })
             foreach (var method in type.GetMethods(BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public |
                                                    BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
             {
@@ -106,7 +112,7 @@ namespace GuestLite
                     failed++;
                 }
             }
-            MelonLogger.Msg($"GuestLite: its code compiled ahead, {done} methods in {watch.ElapsedMilliseconds} ms" +
+            Mod.Log.Msg($"GuestLite: its code compiled ahead, {done} methods in {watch.ElapsedMilliseconds} ms" +
                             (failed > 0 ? $" ({failed} left to compile on first use)" : ""));
         }
 
@@ -120,21 +126,26 @@ namespace GuestLite
             _toldAt = Time.unscaledTime;
             Unbind();
             _episodes = _under01 = _under025 = _under05 = _held = _slowStalls = _teleports = _pendingFrames = _adopted = 0;
+            _resets = _bad = 0;
             _longest = _residualSum = _residualMax = 0f;
-            _checkMoved = _checkWanted = 0f;
+            _checkFails = 0;
+            _checkStep = _checkMoved = _checkWanted = 0f;
+            _alpha = 0.5f;
             _windowEpisodes = 0;
             _windowLongest = _windowResidualMax = 0f;
+            Neighbours.Joined();
         }
 
         internal static void Left()
         {
+            Neighbours.Left();
             if (!_joined) return;
             _joined = false;
             bool told = _ready && !_off;
             Unbind();
             _ready = false;
             if (!told && _episodes == 0) return;
-            MelonLogger.Msg($"GuestLite: the bridge in this game: {_episodes} stall(s) drawn over" +
+            Mod.Log.Msg($"GuestLite: the bridge in this game: {_episodes} stall(s) drawn over" +
                             (_episodes == 0 ? "" :
                                 $" (under 0.1 s {_under01}, 0.1-0.25 s {_under025}, 0.25-0.5 s {_under05}, longer {_held}), the longest " +
                                 $"{_longest:0.00} s; the car {(_episodes - _teleports > 0 ? _residualSum / (_episodes - _teleports) : 0f):0.00} m " +
@@ -142,13 +153,15 @@ namespace GuestLite
                             $"; {_slowStalls} stall(s) of a car under {MinSpeed * 3.6f:0} km/h left alone" +
                             (_teleports > 0 ? $"; {_teleports} too far to ease (left to the game)" : "") +
                             (_adopted > 0 ? $"; the game's corrections taken into the return {_adopted} time(s)" : "") +
+                            (_resets > 0 ? $"; the game reset its offset during a return {_resets} time(s)" : "") +
                             (_pendingFrames > 0 ? $"; {_pendingFrames} frame(s) the game corrected while drawing" : ""));
         }
 
         // the car this player sits in and has input authority over (null: none, or someone else's)
         internal static void SetCar(NetworkObject car)
         {
-            if (!_joined) return;
+            // once the bridge is off for this game there is nothing to bind, and a bind that fails is not told again
+            if (!_joined || _off) return;
             if (car == null)
             {
                 if (_car != null) Unbind();
@@ -168,7 +181,8 @@ namespace GuestLite
                 IntPtr ptr = nrb.Pointer;
                 int pos = Offset(ptr, "_correctionOffsetPosition"), rot = Offset(ptr, "_correctionOffsetRotation");
                 int pending = Offset(ptr, "_correctionPending");
-                if (pos < 0 || rot < 0 || pending < 0)
+                // the pending flag only feeds a count: the bridge does without it
+                if (pos < 0 || rot < 0)
                 {
                     TellCar($"the bridge left '{car.name}' alone: the game's correction offset is not where it was " +
                             $"(position {pos}, rotation {rot}, pending {pending})");
@@ -208,15 +222,20 @@ namespace GuestLite
                 if (!Mod.BridgeOn.Value)
                 {
                     _mode = Mode.Idle;
+                    Neighbours.Quiet();
                     return;
                 }
-                if (_car == null || _nrb == null || _body == null || _nrbPtr == IntPtr.Zero) return;
+                if (_car == null || _nrb == null || _body == null || _nrbPtr == IntPtr.Zero)
+                {
+                    Neighbours.Quiet();                           // no car driven: the other cars' bridge does not step either
+                    return;
+                }
                 Step(runner);
                 float now = Time.unscaledTime;
                 if (now - _toldAt >= TellEvery)
                 {
                     if (_windowEpisodes > 0)
-                        MelonLogger.Msg($"GuestLite: the bridge: {_windowEpisodes} stall(s) in the last {now - _toldAt:0} s drawn over " +
+                        Mod.Log.Msg($"GuestLite: the bridge: {_windowEpisodes} stall(s) in the last {now - _toldAt:0} s drawn over " +
                                         $"(the longest {_windowLongest:0.00} s), the car eased back from at most {_windowResidualMax:0.00} m");
                     _toldAt = now;
                     _windowEpisodes = 0;
@@ -232,7 +251,9 @@ namespace GuestLite
         // after the game drew the car: where it is on the screen
         internal static void LateUpdate()
         {
-            if (!_joined || _off || !_ready || _drawn == null) return;
+            if (!_joined || _off || !_ready) return;
+            Neighbours.LateUpdate();
+            if (_drawn == null) return;
             try
             {
                 _drawnPrev = _drawnPos;
@@ -240,22 +261,29 @@ namespace GuestLite
                 _drawnPos = V(_drawn.position);
                 _drawnRot = Q(_drawn.rotation);
                 _haveDrawn = true;
-                if (_verified || _mode != Mode.Bridging || !had) return;
-                // the first bridged frames, the first left out: did the game draw the car on?
-                if (++_checkFrames < 2) return;
+                if (_verified || _mode != Mode.Bridging || !had || _checkStep <= 0f) return;
+                // did the game draw what the bridge wrote? Only frames in which the game's own drawing stood still
                 _checkMoved += NV.Distance(_drawnPos, _drawnPrev);
-                _checkWanted += _v.Length() * Time.deltaTime;
-                if (_checkWanted < 0.5f) return;              // summed over the stalls until there is enough to judge
+                _checkWanted += _checkStep;
+                if (_checkWanted < 0.3f) return;              // summed over the stalls until there is enough to judge
                 if (_checkMoved >= 0.5f * _checkWanted && _checkMoved <= 1.6f * _checkWanted)
                 {
                     _verified = true;
-                    MelonLogger.Msg($"GuestLite: the bridge works: while Fusion waited the car went on {_checkMoved:0.00} m of " +
+                    Mod.Log.Msg($"GuestLite: the bridge works: while Fusion waited the car went on {_checkMoved:0.00} m of " +
                                     $"{_checkWanted:0.00} m on the screen");
+                    return;
+                }
+                if (++_checkFails < 2)
+                {
+                    // one sample can be unlucky: the bridge is judged once more before it is switched off
+                    Mod.Log.Warning($"GuestLite: while Fusion waited the car went on {_checkMoved:0.00} m of the bridge's " +
+                                        $"{_checkWanted:0.00} m on the screen: the bridge checks once more");
+                    _checkMoved = _checkWanted = 0f;
                     return;
                 }
                 _off = true;
                 _mode = Mode.Idle;
-                MelonLogger.Warning(_checkMoved < 0.5f * _checkWanted
+                Mod.Log.Warning(_checkMoved < 0.5f * _checkWanted
                     ? $"GuestLite: the game did not draw the bridge (the car went on {_checkMoved:0.00} m of {_checkWanted:0.00} m " +
                       "while Fusion waited): the bridge is off for this game"
                     : $"GuestLite: the car went on {_checkMoved:0.00} m while Fusion waited, more than the bridge's {_checkWanted:0.00} m: " +
@@ -296,14 +324,14 @@ namespace GuestLite
             if (_readyTold) return true;
             _readyTold = true;
             if (_off)
-                MelonLogger.Warning($"GuestLite: the bridge over the host's stalls stays off: {_orderWrong}");
+                Mod.Log.Warning($"GuestLite: the bridge over the host's stalls stays off: {_orderWrong}");
             else if (Mod.BridgeOn.Value)
-                MelonLogger.Msg($"GuestLite: the bridge over the host's stalls is on: when Fusion stops this game's car at its limit " +
+                Mod.Log.Msg($"GuestLite: the bridge over the host's stalls is on: when Fusion stops this game's car at its limit " +
                                 $"of {_rate} ticks ahead of the host, the car is drawn on as it went for up to " +
-                                $"{Math.Max(0.05f, Mod.BridgeMax.Value):0.0#} s and eased back to the game's car once the host's state comes; " +
+                                $"{MaxSeconds():0.0#} s and eased back to the game's car once the host's state comes; " +
                                 "only on this screen");
             else
-                MelonLogger.Msg("GuestLite: the bridge over the host's stalls is off (BridgeStalls = false)");
+                Mod.Log.Msg("GuestLite: the bridge over the host's stalls is off (BridgeStalls = false)");
             return true;
         }
 
@@ -313,11 +341,14 @@ namespace GuestLite
             bool first = _lastTick == int.MinValue;
             bool advanced = tick != _lastTick;
             _lastTick = tick;
+            if (advanced) _alpha = Alpha(runner);        // a stall's first frame needs the alpha of the last frame with a tick
             if (first || latest <= 0) return;
-            bool atLimit = tick - latest >= _rate - 1;   // Fusion runs no tick past the host's latest plus the tick rate
+            bool atLimit = tick - latest >= _rate;       // Fusion runs ticks up to the host's latest plus the tick rate and stops exactly there
             float dt = Time.deltaTime;
             float smoothing = _nrb.CorrectionSmoothingTime;
             if (dt <= 0f) return;
+            // the other cars this game simulates: the same stall, each on its own
+            Neighbours.Step(runner, advanced, atLimit, dt, _alpha, _rate);
             if (smoothing <= 0f)
             {
                 if (_mode != Mode.Idle) _mode = Mode.Idle;
@@ -379,58 +410,56 @@ namespace GuestLite
             _v = v;
             _w = V(_body.angularVelocity);
             _d = NV.Zero;
-            _frozen = 0f;
+            _frozen = 0f;                                 // real time since the stall began: it drives the fade of _g0
+            _bridged = 0f;
+            _lead = (1f - _alpha) / _rate;                // s of its last tick the game's own drawing still has to show
             _g0 = g0;
             _g0r = Valid(g0r);
             _gTau = gTau;
             _mode = Mode.Bridging;
-            _checkFrames = 0;
-            if (!_firstTold && _episodes == 0) _firstSpeed = v.Length();
+            _checkStep = 0f;
         }
 
         private static void Bridging(float dt, float k)
         {
-            float max = Math.Max(0.05f, Mod.BridgeMax.Value);
-            float before = _frozen;
+            float max = MaxSeconds();
+            float before = _bridged;
             _frozen += dt;
-            if (before < max)
+            // the bridge's own clock starts where the game's drawing of its last tick ends, and stops at the limit
+            float now = Math.Min(Math.Max(0f, _frozen - _lead), max);
+            float step = now - before;
+            if (step > 0f)
             {
-                // the part of this frame up to the limit, at its middle: the velocity turning with the car
-                float step = Math.Min(dt, max - before);
+                // this frame's part, at its middle: the velocity turning with the car
                 _d += Turn(_v, _w, before + step * 0.5f) * step;
             }
-            float te = Math.Min(_frozen, max);
+            _bridged = now;
             float fg = MathF.Exp(-_frozen / _gTau);
             NV pos = _g0 * fg + _d;
-            NQ rot = NQ.Normalize(Spin(_w, te) * Pow(_g0r, fg));
+            NQ rot = NQ.Normalize(Spin(_w, now) * Pow(_g0r, fg));
             if (_offPending >= 0 && ReadBool(_offPending)) _pendingFrames++;   // the game will correct in its render first
+            // for the self-check: what this frame adds on the screen, counted only once the game's own drawing stood still
+            // through the whole frame (the frame before was already past it)
+            _checkStep = before > 0f ? NV.Distance(pos, _applied) : 0f;
             Write(pos, rot, k);
         }
 
         private static void Resume(NetworkRunner runner, float dt, float k)
         {
-            float max = Math.Max(0.05f, Mod.BridgeMax.Value);
+            float max = MaxSeconds();
             float frozen = _frozen;
-            bool held = frozen >= max;
-            // where the bridge drew the car last frame, carried on over this one
+            bool held = _bridged >= max;
+            // where the bridge drew the car last frame, carried on over this one in the direction of the bridge's clock
             NV want = _drawnPos;
             NQ wantR = _drawnRot;
             if (!held)
             {
-                want += Turn(_v, _w, frozen) * dt;
+                want += Turn(_v, _w, _bridged) * dt;
                 wantR = NQ.Normalize(Spin(_w, dt) * wantR);
             }
             // where the game will draw its car this frame without an offset: its body after this frame's ticks, back by
             // the part of a tick its interpolation has not reached
-            float alpha = 0.5f;
-            try
-            {
-                alpha = Math.Clamp(runner.LocalAlpha, 0f, 1f);
-            }
-            catch (Exception)
-            {
-                // Fusion's alpha not read: half a tick
-            }
+            float alpha = Alpha(runner);
             NV game = V(_body.position) - V(_body.velocity) * ((1f - alpha) / _rate);
             NQ gameR = Q(_body.rotation);
             NV r = want - game;
@@ -460,31 +489,31 @@ namespace GuestLite
             if (!_firstTold)
             {
                 _firstTold = true;
-                MelonLogger.Msg($"GuestLite: first bridge: Fusion waited {frozen:0.00} s for the host with '{_carName}' at " +
-                                $"{_firstSpeed * 3.6f:0} km/h; drawn on {_d.Length():0.0} m, {off:0.00} m from the game's car when " +
+                Mod.Log.Msg($"GuestLite: first bridge: Fusion waited {frozen:0.00} s for the host with '{_carName}' at " +
+                                $"{_v.Length() * 3.6f:0} km/h; drawn on {_d.Length():0.0} m, {off:0.00} m from the game's car when " +
                                 "Fusion went on, eased back");
             }
-            _r0 = r;
-            _r0r = rr;
-            _t = 0f;
             _mode = Mode.Returning;
             Write(r, rr, k);
         }
 
         private static void Returning(float dt, float k)
         {
-            // the game's own corrections of this frame's ticks were added to what it drew last frame: take them in
+            // what the game left in its offset: what this drew last frame plus the corrections of this frame's ticks,
+            // position and rotation. An offset back at exactly zero is the game's own reset (a correction it does not
+            // smooth, or the sum past its snap limits): the return then goes on from what it drew. (An offset this drew
+            // at next to zero itself is no reset.)
             NV now = ReadV(_offPos);
-            float kept = MathF.Exp(-_t / ReturnTau);
-            if (NV.Distance(now, _applied) > 0.001f && now.LengthSquared() > 1e-8f)
-            {
-                _r0 += (now - _applied) / kept;
-                _adopted++;
-            }
-            _t += dt;
-            kept = MathF.Exp(-_t / ReturnTau);
-            NV r = _r0 * kept;
-            NQ rr = Pow(_r0r, kept);
+            NQ nowR = Valid(ReadQ(_offRot));
+            bool reset = now.LengthSquared() < 1e-8f && Degrees(nowR) < 0.01f &&
+                         (_applied.LengthSquared() >= 1e-8f || Degrees(_appliedR) >= 0.01f);
+            if (reset) _resets++;
+            else if (NV.Distance(now, _applied) > 0.001f || Degrees(NQ.Normalize(nowR * NQ.Inverse(_appliedR))) > 0.05f) _adopted++;
+            NV from = reset ? _applied : now;
+            NQ fromR = reset ? _appliedR : nowR;
+            float keep = MathF.Exp(-dt / ReturnTau);
+            NV r = from * keep;
+            NQ rr = Pow(fromR, keep);
             if (r.Length() < DoneMetres && Degrees(rr) < DoneDegrees)
             {
                 _mode = Mode.Idle;                            // what is left fades with the game's own smoothing
@@ -496,10 +525,46 @@ namespace GuestLite
         // into the game's offset, so that after its render's fade (k) exactly pos and rot are drawn
         private static void Write(NV pos, NQ rot, float k)
         {
-            WriteV(_offPos, pos / k);
-            WriteQ(_offRot, Pow(rot, 1f / k));
+            NV p = pos / k;
+            NQ q = Pow(rot, 1f / k);
+            if (!Finite(p.X) || !Finite(p.Y) || !Finite(p.Z) || !Finite(q.X) || !Finite(q.Y) || !Finite(q.Z) || !Finite(q.W))
+            {
+                // not seen in play: rather no offset than a broken one
+                _mode = Mode.Idle;
+                _applied = NV.Zero;
+                _appliedR = NQ.Identity;
+                WriteV(_offPos, NV.Zero);
+                WriteQ(_offRot, NQ.Identity);
+                if (_bad++ == 0) Mod.Log.Warning("GuestLite: the bridge came to a number that is not finite and let go of the car's offset");
+                return;
+            }
+            WriteV(_offPos, p);
+            WriteQ(_offRot, q);
             _applied = pos;
             _appliedR = rot;
+        }
+
+        internal static bool Finite(float value) => !float.IsNaN(value) && !float.IsInfinity(value);
+
+        // how far into its last tick the game draws this frame, 0..1 (Fusion's LocalAlpha); half a tick if it cannot be read
+        internal static float Alpha(NetworkRunner runner)
+        {
+            try
+            {
+                float alpha = runner.LocalAlpha;
+                return float.IsNaN(alpha) ? 0.5f : Math.Clamp(alpha, 0f, 1f);
+            }
+            catch (Exception)
+            {
+                return 0.5f;
+            }
+        }
+
+        // BridgeMaxSeconds as used: 0.05 to 2 s, the default if it is not a number
+        internal static float MaxSeconds()
+        {
+            float seconds = Mod.BridgeMax.Value;
+            return float.IsNaN(seconds) ? 0.5f : Math.Clamp(seconds, 0.05f, 2f);
         }
 
         private static void Unbind()
@@ -519,7 +584,7 @@ namespace GuestLite
         {
             if (_carTold) return;
             _carTold = true;
-            MelonLogger.Msg("GuestLite: " + text);
+            Mod.Log.Msg("GuestLite: " + text);
         }
 
         private static void Fail(Exception e)
@@ -528,10 +593,10 @@ namespace GuestLite
             {
                 _off = true;
                 _mode = Mode.Idle;
-                MelonLogger.Warning($"GuestLite: the bridge is off for this game after {_errors} errors, the last {e.GetType().Name}: {e.Message}");
+                Mod.Log.Warning($"GuestLite: the bridge is off for this game after {_errors} errors, the last {e.GetType().Name}: {e.Message}");
                 return;
             }
-            MelonLogger.Warning($"GuestLite: the bridge: {e.GetType().Name}: {e.Message}");
+            Mod.Log.Warning($"GuestLite: the bridge: {e.GetType().Name}: {e.Message}");
         }
 
         // null when Fusion simulates before the scripts' Update and draws after it (its default updater); else why not
@@ -577,7 +642,7 @@ namespace GuestLite
         }
 
         // the offset of an instance field, by its name, in the object's class or the classes it derives from
-        private static int Offset(IntPtr obj, string name)
+        internal static int Offset(IntPtr obj, string name)
         {
             for (IntPtr klass = IL2CPP.il2cpp_object_get_class(obj); klass != IntPtr.Zero; klass = IL2CPP.il2cpp_class_get_parent(klass))
             {
@@ -618,28 +683,28 @@ namespace GuestLite
             p[3] = q.W;
         }
 
-        private static NV V(Vector3 v) => new(v.x, v.y, v.z);
+        internal static NV V(Vector3 v) => new(v.x, v.y, v.z);
 
-        private static NQ Q(Quaternion q) => Valid(new NQ(q.x, q.y, q.z, q.w));
+        internal static NQ Q(Quaternion q) => Valid(new NQ(q.x, q.y, q.z, q.w));
 
-        private static NQ Valid(NQ q)
+        internal static NQ Valid(NQ q)
         {
             float n = q.Length();
             return n < 1e-4f || float.IsNaN(n) ? NQ.Identity : q * (1f / n);
         }
 
         // the rotation the angular velocity w (rad/s, world) turns in t seconds
-        private static NQ Spin(NV w, float t)
+        internal static NQ Spin(NV w, float t)
         {
             float rate = w.Length();
             float angle = rate * t;
             return angle < 1e-6f ? NQ.Identity : NQ.CreateFromAxisAngle(w / rate, angle);
         }
 
-        private static NV Turn(NV v, NV w, float t) => NV.Transform(v, Spin(w, t));
+        internal static NV Turn(NV v, NV w, float t) => NV.Transform(v, Spin(w, t));
 
         // q to the power s: the same axis, s times the angle (under half a turn)
-        private static NQ Pow(NQ q, float s)
+        internal static NQ Pow(NQ q, float s)
         {
             q = Valid(q);
             if (q.W < 0f) q = NQ.Negate(q);
@@ -651,7 +716,7 @@ namespace GuestLite
             return NQ.CreateFromAxisAngle(axis, angle);
         }
 
-        private static float Degrees(NQ q)
+        internal static float Degrees(NQ q)
         {
             q = Valid(q);
             return 2f * MathF.Acos(Math.Clamp(Math.Abs(q.W), 0f, 1f)) * (180f / MathF.PI);
