@@ -44,6 +44,7 @@ namespace GuestLite
         }
 
         private const float Refind = 10f;      // s: a car's parts looked for again (a cosmetic fitted or taken off)
+        private const float RefindNone = 1f;    // s: the same while a car has none – the game fits a spawned car's parts a moment after the car is there
         private const int MaxErrors = 3;
 
         private static readonly Dictionary<IntPtr, Car> Cars = new();
@@ -52,6 +53,7 @@ namespace GuestLite
         internal static NetworkRunner Runner;   // this game's runner while it is a guest (Far sets it every frame)
 
         private static bool _joined, _off, _resim, _firstTold, _partsTold;
+        private static bool _hooked;   // the physics step's hook is in (once in, it stays for this run of the game)
         private static int _errors, _puts, _partsMost, _carsMost;
         private static int _offCount;
         private static float _offSum, _offMax;
@@ -72,10 +74,10 @@ namespace GuestLite
             Cars.Clear();
             Runner = null;
             if (_partsMost == 0) return;
-            MelonLogger.Msg($"GuestLite: the dangling parts in this game: put back after {_puts} resimulation(s), up to {_partsMost} " +
+            Mod.Log.Msg($"GuestLite: the dangling parts in this game: put back after {_puts} resimulation(s), up to {_partsMost} " +
                             $"part(s) on {_carsMost} car(s)" +
                             (_offCount > 0
-                                ? $"; the resimulations had carried them {_offSum / _offCount * 100f:0} cm off on average, at most {_offMax * 100f:0} cm"
+                                ? $"; the resimulations had carried the farthest part {_offSum / _offCount * 100f:0} cm off on average, at most {_offMax * 100f:0} cm"
                                 : ""));
         }
 
@@ -90,6 +92,17 @@ namespace GuestLite
             }
             try
             {
+                if (!_hooked)
+                {
+                    // the hook goes in on the first visit as a guest that has the dangling parts on; without it they are left to the game
+                    _hooked = Mod.HookStep();
+                    if (!_hooked)
+                    {
+                        _off = true;
+                        Cars.Clear();
+                        return;
+                    }
+                }
                 float now = Time.unscaledTime;
                 Seen.Clear();
                 foreach (var networked in simulated)
@@ -103,7 +116,7 @@ namespace GuestLite
                         Cars[key] = car;
                         Find(car, now);
                     }
-                    else if (now - car.FoundAt >= Refind) Find(car, now);
+                    else if (now - car.FoundAt >= (car.Parts.Count == 0 ? RefindNone : Refind)) Find(car, now);
                 }
                 Gone.Clear();
                 foreach (var key in Cars.Keys)
@@ -137,7 +150,9 @@ namespace GuestLite
             {
                 if (_resim)
                 {
-                    // resimulated this frame with no forward tick after it (Fusion at its limit): put back before it is drawn
+                    // a resimulation with no forward tick after it has not been seen (in the game's build of 31 October 2026
+                    // Fusion resimulates only in a frame that also runs a forward tick); kept as a net: the parts are put back
+                    // before they are drawn
                     _resim = false;
                     Put();
                 }
@@ -178,7 +193,9 @@ namespace GuestLite
             car.FoundAt = now;
             car.Parts.Clear();
             if (car.Body == null) return;
-            var bodies = car.Object.GetComponentsInChildren<Rigidbody>(true);
+            // only the bodies on active objects are asked for: a car carries about 125 Rigidbodies, nearly all on switched-off
+            // cosmetics, and the search of a car without parts is repeated every second, so it has to be cheap
+            var bodies = car.Object.GetComponentsInChildren<Rigidbody>(false);
             for (int i = 0; bodies != null && i < bodies.Length; i++)
             {
                 var body = bodies[i];
@@ -192,7 +209,7 @@ namespace GuestLite
             if (_partsTold || car.Parts.Count == 0) return;
             _partsTold = true;
             var names = car.Parts.GroupBy(p => p.Body.name).Select(g => g.Count() > 1 ? $"{g.Key} x{g.Count()}" : g.Key);
-            MelonLogger.Msg($"GuestLite: dangling parts on '{car.Name}': {car.Parts.Count} ({string.Join(", ", names)}); they keep their own " +
+            Mod.Log.Msg($"GuestLite: dangling parts on '{car.Name}': {car.Parts.Count} ({string.Join(", ", names)}); they keep their own " +
                             "swing through Fusion's resimulations");
         }
 
@@ -258,7 +275,7 @@ namespace GuestLite
             _offMax = Math.Max(_offMax, off);
             if (_firstTold) return;
             _firstTold = true;
-            MelonLogger.Msg($"GuestLite: first resimulation with the dangling parts put back: {put} part(s); it had carried them up to " +
+            Mod.Log.Msg($"GuestLite: first resimulation with the dangling parts put back: {put} part(s); it had carried them up to " +
                             $"{off * 100f:0} cm from where they hung");
         }
 
@@ -268,11 +285,11 @@ namespace GuestLite
             {
                 _off = true;
                 Cars.Clear();
-                MelonLogger.Warning($"GuestLite: the dangling parts are left to the game for this game after {_errors} errors, the last " +
+                Mod.Log.Warning($"GuestLite: the dangling parts are left to the game for this game after {_errors} errors, the last " +
                                     $"{e.GetType().Name}: {e.Message}");
                 return;
             }
-            MelonLogger.Warning($"GuestLite: the dangling parts: {e.GetType().Name}: {e.Message}");
+            Mod.Log.Warning($"GuestLite: the dangling parts: {e.GetType().Name}: {e.Message}");
         }
 
         private static NV V(Vector3 v) => new(v.x, v.y, v.z);
